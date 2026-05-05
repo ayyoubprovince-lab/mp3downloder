@@ -1,7 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactCompiler: true,
-  serverExternalPackages: ['yt-dlp-exec', 'ffmpeg-static'],
+  serverExternalPackages: ['@distube/ytdl-core', 'ffmpeg-static'],
   images: {
     remotePatterns: [
       { protocol: 'https', hostname: 'i.ytimg.com' },

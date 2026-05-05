@@ -1,8 +1,9 @@
-import ytdlp from 'yt-dlp-exec';
+import ytdl from '@distube/ytdl-core';
 import ffmpegPath from 'ffmpeg-static';
 import { spawn } from 'child_process';
 import { unlink } from 'fs/promises';
 import { existsSync } from 'fs';
+import { createWriteStream } from 'fs';
 import path from 'path';
 import os from 'os';
 
@@ -15,65 +16,79 @@ function isValidVideoId(id) {
 const CONTENT_TYPES = {
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
-  webm: 'video/webm',
   mp4: 'video/mp4',
 };
 
-// Use yt-dlp-exec (bundled binary) to get the direct stream URL — no PATH dependency
-async function getYouTubeStreamUrl(videoId) {
-  // ytdlp() returns stdout as a string when not JSON
-  const result = await ytdlp(`https://www.youtube.com/watch?v=${videoId}`, {
-    format: 'bestaudio[ext=webm]/bestaudio/best',
-    g: true,           // print URL only, no download
-    noPlaylist: true,
-    socketTimeout: 30,
-  });
+const FFMPEG_ARGS = {
+  mp3: ['-vn', '-c:a', 'libmp3lame', '-b:a', '192k', '-ar', '44100', '-ac', '2'],
+  wav: ['-vn', '-acodec', 'pcm_s16le', '-ar', '44100', '-ac', '2'],
+  mp4: ['-c:v', 'libx264', '-c:a', 'aac', '-crf', '28'],
+};
 
-  // result is the raw stdout string — may have multiple lines, take first
-  const url = typeof result === 'string' ? result.split('\n')[0].trim() : null;
-  if (!url) throw new Error('yt-dlp returned no stream URL');
-  return url;
-}
-
-// Server-side FFmpeg conversion (ffmpeg must be on PATH, or use ffmpeg-static)
-function convertWithFFmpeg(inputUrl, outputFile, format) {
+/**
+ * Download audio stream from YouTube via @distube/ytdl-core,
+ * pipe through ffmpeg-static, write to a tmp file, return the buffer.
+ */
+function convertStream(videoId, format) {
   return new Promise((resolve, reject) => {
-    const args = ['-y', '-i', inputUrl, '-t', '600'];
+    const outputFile = path.join(os.tmpdir(), `mp3juice-${videoId}-${Date.now()}.${format}`);
 
-    if (format === 'mp3') {
-      args.push('-vn', '-c:a', 'libmp3lame', '-b:a', '192k', '-ar', '44100', '-ac', '2');
-    } else if (format === 'wav') {
-      args.push('-vn', '-acodec', 'pcm_s16le', '-ar', '44100', '-ac', '2');
-    } else if (format === 'webm') {
-      args.push('-c:v', 'libvpx', '-c:a', 'libopus', '-q:v', '5');
-    } else if (format === 'mp4') {
-      args.push('-c:v', 'libx264', '-c:a', 'aac', '-crf', '28');
-    }
+    // ytdl stream — audio only, best quality
+    const audioStream = ytdl(`https://www.youtube.com/watch?v=${videoId}`, {
+      filter: 'audioonly',
+      quality: 'highestaudio',
+      requestOptions: {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36',
+        },
+      },
+    });
 
-    args.push(outputFile);
+    audioStream.on('error', (err) => reject(new Error(`ytdl error: ${err.message}`)));
 
-    const ffmpegProcess = spawn(ffmpegPath, args);
+    // Spawn ffmpeg, read from stdin, write to output file
+    const ffmpegArgs = [
+      '-y',
+      '-i', 'pipe:0',          // read from stdin
+      '-t', '600',              // max 10 min
+      ...FFMPEG_ARGS[format],
+      outputFile,
+    ];
+
+    const ff = spawn(ffmpegPath, ffmpegArgs);
     let stderr = '';
+    ff.stderr.on('data', (d) => { stderr += d.toString(); });
 
-    ffmpegProcess.stderr.on('data', (d) => { stderr += d.toString(); });
+    // Pipe ytdl → ffmpeg stdin
+    audioStream.pipe(ff.stdin);
+
+    // Handle ffmpeg stdin errors (e.g. ytdl closes early)
+    ff.stdin.on('error', () => {});
 
     const timer = setTimeout(() => {
-      ffmpegProcess.kill();
+      ff.kill();
       reject(new Error('FFmpeg conversion timed out'));
-    }, 300000);
+    }, 280000); // 4m40s — under Vercel's 5min max
 
-    ffmpegProcess.on('close', (code) => {
+    ff.on('close', async (code) => {
       clearTimeout(timer);
       if (code !== 0) {
-        reject(new Error(`FFmpeg failed (exit ${code}): ${stderr.slice(0, 300)}`));
-      } else if (!existsSync(outputFile)) {
-        reject(new Error('FFmpeg produced no output file'));
-      } else {
-        resolve();
+        return reject(new Error(`FFmpeg failed (exit ${code}): ${stderr.slice(0, 300)}`));
+      }
+      if (!existsSync(outputFile)) {
+        return reject(new Error('FFmpeg produced no output file'));
+      }
+      try {
+        const { readFile } = await import('fs/promises');
+        const buffer = await readFile(outputFile);
+        unlink(outputFile).catch(() => {});
+        resolve(buffer);
+      } catch (e) {
+        reject(e);
       }
     });
 
-    ffmpegProcess.on('error', (err) => {
+    ff.on('error', (err) => {
       clearTimeout(timer);
       reject(new Error(`Failed to start ffmpeg: ${err.message}`));
     });
@@ -91,24 +106,13 @@ export async function GET(request) {
 
   if (!Object.keys(CONTENT_TYPES).includes(format)) {
     return Response.json(
-      { error: 'Invalid format. Supported: mp3, wav, webm, mp4' },
+      { error: `Invalid format. Supported: ${Object.keys(CONTENT_TYPES).join(', ')}` },
       { status: 400 }
     );
   }
 
-  const outputFile = path.join(
-    os.tmpdir(),
-    `mp3juice-${videoId}-${Date.now()}.${format}`
-  );
-
   try {
-    const streamUrl = await getYouTubeStreamUrl(videoId);
-    await convertWithFFmpeg(streamUrl, outputFile, format);
-
-    const { readFile } = await import('fs/promises');
-    const buffer = await readFile(outputFile);
-
-    unlink(outputFile).catch(() => {});
+    const buffer = await convertStream(videoId, format);
 
     return new Response(buffer, {
       status: 200,
@@ -120,7 +124,6 @@ export async function GET(request) {
     });
   } catch (err) {
     console.error('[proxy error]', err?.message ?? err);
-    unlink(outputFile).catch(() => {});
     return Response.json(
       { error: err?.message ?? 'Conversion failed' },
       { status: 500 }
