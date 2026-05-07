@@ -1,51 +1,71 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import Image from 'next/image';
-import { Download, Music, Loader2, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Download, Music, Loader2, CheckCircle2, AlertCircle, X } from 'lucide-react';
+import { useFFmpeg } from '@/app/hooks/useFFmpeg';
 
-function formatDuration(seconds) {
-  if (!seconds) return '';
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
+function formatDuration(totalSeconds) {
+  if (!totalSeconds) return '';
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = totalSeconds % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
 export default function ResultCard({ result }) {
   const { title, thumbnail, thumbnailFallback, duration, author, videoId } = result;
+  const { convert, cancel, revokeUrl } = useFFmpeg();
 
-  const [status, setStatus] = useState('idle'); // idle | loading | done | error
+  const [status, setStatus] = useState('idle');
+  const [statusMsg, setStatusMsg] = useState('');
   const [convertError, setConvertError] = useState('');
   const [downloadUrl, setDownloadUrl] = useState(null);
   const [downloadFilename, setDownloadFilename] = useState('');
   const [format, setFormat] = useState('mp3');
   const [imgSrc, setImgSrc] = useState(thumbnail);
 
+  useEffect(() => {
+    return () => {
+      if (downloadUrl) revokeUrl(downloadUrl);
+    };
+  }, [downloadUrl, revokeUrl]);
+
   async function handleConvert() {
+    if (downloadUrl) {
+      revokeUrl(downloadUrl);
+      setDownloadUrl(null);
+    }
+
     setStatus('loading');
     setConvertError('');
-    setDownloadUrl(null);
+    setStatusMsg('Starting...');
 
     try {
-      const res = await fetch(`/api/proxy?videoId=${encodeURIComponent(videoId)}&format=${format}`);
-
-      if (!res.ok) {
-        const json = await res.json().catch(() => ({}));
-        throw new Error(json.error ?? `Server error ${res.status}`);
-      }
-
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
+      const { url, size } = await convert(videoId, format, (msg) => setStatusMsg(msg));
       const safeName = title.replace(/[^a-z0-9]/gi, '_').slice(0, 60);
-
       setDownloadFilename(`${safeName}.${format}`);
       setDownloadUrl(url);
       setStatus('done');
+      setStatusMsg(`${(size / 1024 / 1024).toFixed(1)}MB ready`);
     } catch (err) {
-      console.error(err);
+      if (err?.name === 'AbortError') {
+        setStatus('idle');
+        setStatusMsg('');
+        return;
+      }
       setConvertError(err?.message ?? 'Conversion failed. Try again.');
       setStatus('error');
     }
+  }
+
+  function handleCancel() {
+    cancel();
+    setStatus('idle');
+    setStatusMsg('');
   }
 
   const isConverting = status === 'loading';
@@ -53,11 +73,10 @@ export default function ResultCard({ result }) {
   return (
     <article className="w-full max-w-2xl rounded-2xl border border-zinc-200 bg-white p-4 shadow-sm dark:border-zinc-700 dark:bg-zinc-900">
       <div className="flex gap-4">
-        {/* Thumbnail */}
         <div className="relative h-24 w-40 shrink-0 overflow-hidden rounded-lg bg-zinc-100 dark:bg-zinc-800">
           <Image
             src={imgSrc}
-            alt={`Thumbnail for ${title}`}
+            alt=""
             fill
             className="object-cover"
             sizes="160px"
@@ -70,10 +89,9 @@ export default function ResultCard({ result }) {
             {title}
           </h2>
           <p className="text-xs text-zinc-500 dark:text-zinc-400">
-            {author}{duration ? ` · ${formatDuration(duration)}` : ''}
+            {author}{duration ? ` \u00B7 ${formatDuration(duration)}` : ''}
           </p>
 
-          {/* Format selector */}
           <div className="mt-2 flex items-center gap-2">
             <span className="text-xs text-zinc-500 dark:text-zinc-400">Format:</span>
             {['mp3', 'wav', 'mp4'].map((f) => (
@@ -93,15 +111,13 @@ export default function ResultCard({ result }) {
             ))}
           </div>
 
-          {/* Loading indicator */}
           {isConverting && (
-            <div className="mt-2 flex items-center gap-2">
-              <Loader2 className="h-4 w-4 animate-spin text-red-500" />
-              <p className="text-xs text-zinc-500">Converting on server… this may take a moment.</p>
+            <div className="mt-2 flex items-center gap-2" role="status" aria-live="polite">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-red-500 shrink-0" />
+              <p className="text-xs text-zinc-500">{statusMsg}</p>
             </div>
           )}
 
-          {/* Buttons */}
           <div className="mt-auto flex flex-wrap gap-2 pt-2">
             {status !== 'done' && (
               <button
@@ -114,7 +130,17 @@ export default function ResultCard({ result }) {
                   ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   : <Music className="h-3.5 w-3.5" />
                 }
-                {isConverting ? 'Converting…' : `Convert to ${format.toUpperCase()}`}
+                {isConverting ? 'Converting...' : `Convert to ${format.toUpperCase()}`}
+              </button>
+            )}
+
+            {isConverting && (
+              <button
+                type="button"
+                onClick={handleCancel}
+                className="flex items-center gap-1 rounded-full border border-zinc-300 px-3 py-1.5 text-xs text-zinc-600 transition hover:border-red-400 hover:text-red-600 dark:border-zinc-600 dark:text-zinc-400"
+              >
+                <X className="h-3 w-3" /> Cancel
               </button>
             )}
 
@@ -130,7 +156,6 @@ export default function ResultCard({ result }) {
             )}
           </div>
 
-          {/* Status feedback */}
           {status === 'done' && (
             <p className="flex items-center gap-1 text-xs text-green-600">
               <CheckCircle2 className="h-3.5 w-3.5" /> Ready to download

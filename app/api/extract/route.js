@@ -1,12 +1,15 @@
+import { logger } from '@/app/lib/logger.js';
+
 export const dynamic = 'force-dynamic';
 
 function extractVideoId(url) {
   try {
+    if (!url.includes('://')) url = 'https://' + url;
     const parsed = new URL(url);
     if (parsed.hostname === 'youtu.be') {
-      return parsed.pathname.slice(1).split('?')[0] || null;
+      return parsed.pathname.slice(1).split(/[?&]/)[0] || null;
     }
-    if (parsed.hostname.includes('youtube.com')) {
+    if (parsed.hostname.includes('youtube.com') || parsed.hostname.includes('m.youtube.com')) {
       const v = parsed.searchParams.get('v');
       if (v) return v;
       const match = parsed.pathname.match(/\/(shorts|embed|v)\/([a-zA-Z0-9_-]{11})/);
@@ -34,40 +37,52 @@ export async function GET(request) {
 
   if (!videoId || !isValidVideoId(videoId)) {
     return Response.json(
-      { error: 'Invalid YouTube URL. Please provide a valid YouTube link.' },
+      { error: 'Invalid YouTube URL. Paste a full link like https://youtube.com/watch?v=...' },
       { status: 400 }
     );
   }
 
   try {
-    // YouTube oEmbed — public API, no key, no bot detection
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+
     const oembedRes = await fetch(
       `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`,
-      { headers: { 'User-Agent': 'Mozilla/5.0' }, next: { revalidate: 3600 } }
+      {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        next: { revalidate: 3600 },
+        signal: controller.signal,
+      }
     );
+
+    clearTimeout(timer);
 
     if (!oembedRes.ok) {
       return Response.json(
-        { error: 'Unable to fetch video information. Video may be unavailable or private.' },
+        { error: 'Video not found or is unavailable.' },
         { status: 404 }
       );
     }
 
     const oembed = await oembedRes.json();
 
-    // noembed for duration — optional, don't fail if unavailable
     let duration = 0;
     try {
+      const noembedController = new AbortController();
+      const noembedTimer = setTimeout(() => noembedController.abort(), 10000);
+
       const noembedRes = await fetch(
         `https://noembed.com/embed?url=https://www.youtube.com/watch?v=${videoId}`,
-        { next: { revalidate: 3600 } }
+        { next: { revalidate: 3600 }, signal: noembedController.signal }
       );
+
+      clearTimeout(noembedTimer);
+
       if (noembedRes.ok) {
         const noembed = await noembedRes.json();
         if (noembed.duration) duration = parseInt(noembed.duration, 10);
       }
     } catch {
-      // duration is optional
     }
 
     return Response.json({
@@ -79,11 +94,13 @@ export async function GET(request) {
         duration,
         author: oembed.author_name ?? '',
         videoId,
-        url: `/api/proxy?videoId=${videoId}`,
       },
     });
   } catch (err) {
-    console.error('[extract error]', err?.message ?? err);
+    if (err?.name === 'AbortError') {
+      return Response.json({ error: 'Request timed out. Please try again.' }, { status: 504 });
+    }
+    logger.error({ error: err?.message, videoId }, 'extract failed');
     return Response.json(
       { error: 'Failed to fetch video info. Please try again.' },
       { status: 500 }
